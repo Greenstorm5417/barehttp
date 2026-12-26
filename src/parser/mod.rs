@@ -125,3 +125,28 @@ pub(crate) use response::{TAIL_BODY_MAX, tail_slice};
 #[cfg(test)]
 pub use wire_request::serialize_request;
 pub use wire_request::{HeadOptions, RequestHead, SliceSink};
+
+#[cfg(test)]
+mod header_end_tests {
+  use super::has_complete_headers;
+  use alloc::vec::Vec;
+
+  /// Every input of up to 8 bytes over the bytes that matter to the scan.
+  #[test]
+  fn complete_only_with_a_blank_line() {
+    assert!(!has_complete_headers(b"HTTP/1.1 200 OK\r\n"));
+    for len in 0..=8u32 {
+      for code in 0..3usize.pow(len) {
+        let data: Vec<u8> = (0..len)
+          .map(|i| match code.checked_div(3usize.pow(i)).unwrap_or(0) % 3 {
+            0 => b'\r',
+            1 => b'\n',
+            _ => b'x',
+          })
+          .collect();
+        let blank_line = data.windows(4).any(|w| w == b"\r\n\r\n") || data.windows(2).any(|w| w == b"\n\n");
+        assert_eq!(has_complete_headers(&data), blank_line, "{data:?}");
+      }
+    }
+  }
+}
