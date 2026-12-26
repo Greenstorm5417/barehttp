@@ -741,18 +741,12 @@ mod kani_uri_proofs {
     assert_eq!(Uri::parse("Http://example.com/").unwrap().port_or_default(), 80);
   }
 
-  /// ASCII lowercase idempotence for a bounded host label (pool key invariant).
+  /// ASCII lowercase idempotence for any host byte (pool key invariant).
+  ///
+  /// Per byte on purpose: symbolic `str` allocation made CBMC exhaust the CI runner.
   #[kani::proof]
-  #[kani::unwind(16)]
   fn ascii_lowercase_idempotent_label() {
-    let mut raw = [0u8; 4];
-    for b in &mut raw {
-      *b = kani::any();
-      kani::assume(b.is_ascii_alphanumeric());
-    }
-    let s = core::str::from_utf8(&raw).unwrap();
-    let once = s.to_ascii_lowercase();
-    let twice = once.to_ascii_lowercase();
-    assert_eq!(once, twice);
+    let once = kani::any::<u8>().to_ascii_lowercase();
+    assert_eq!(once, once.to_ascii_lowercase());
   }
 }
