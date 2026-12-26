@@ -306,8 +306,9 @@ impl<'a, S: BlockingSocket> Connection<'a, S> {
         .spill
         .extend_from_slice(self.scratch.get(..*filled).unwrap_or(&[]));
     }
-    let n = read_into_spare(self.socket, &mut self.spill, SCRATCH_LEN)?;
+    let n = read_at(self.socket, &mut self.spill, *filled, SCRATCH_LEN)?;
     *filled = filled.saturating_add(n);
+    self.spill.truncate(*filled);
     Ok(n)
   }
 
@@ -370,30 +371,25 @@ fn read_socket<S: BlockingSocket>(
   }
 }
 
-/// Read up to `max` bytes from the socket directly into `buf`'s spare capacity.
-fn read_into_spare<S: BlockingSocket>(
+/// Read up to `max` bytes from the socket into `buf[filled..]`, returning the
+/// count read.
+///
+/// `buf` is zero-extended as needed and keeps that length: `buf.len()` is the
+/// initialized high-water mark, `filled` the valid data. [`BlockingSocket`] is a
+/// safe trait, so an adapter may inspect `dst` or over-report its count; it must
+/// never see uninitialized memory. Callers truncate `buf` when done, and each
+/// byte is zeroed only once however short the reads are.
+fn read_at<S: BlockingSocket>(
   socket: &mut S,
   buf: &mut Vec<u8>,
+  filled: usize,
   max: usize,
 ) -> Result<usize, Error> {
-  if max == 0 {
-    return Ok(0);
+  let end = filled.saturating_add(max);
+  if buf.len() < end {
+    buf.resize(end, 0);
   }
-  if buf.capacity().saturating_sub(buf.len()) < max {
-    buf.reserve(max);
-  }
-  let uninit = buf.spare_capacity_mut();
-  let to_read = uninit.len().min(max);
-  // SAFETY: `BlockingSocket::read` only writes into `dst` (OS/TLS adapters never
-  // read the destination). Treating spare `MaybeUninit<u8>` as `&mut [u8]` for
-  // the duration of the write is the standard direct-into-buffer pattern.
-  let dst = unsafe { core::slice::from_raw_parts_mut(uninit.as_mut_ptr().cast::<u8>(), to_read) };
-  let n = read_socket(socket, dst)?;
-  // SAFETY: `read` initialized the first `n <= to_read` spare bytes.
-  unsafe {
-    buf.set_len(buf.len().saturating_add(n));
-  }
-  Ok(n)
+  read_socket(socket, buf.get_mut(filled..end).unwrap_or(&mut []))
 }
 
 /// `Vec` → `Bytes` without a shared-header allocation or retained slack.
@@ -422,12 +418,23 @@ fn read_content_length_into<S: BlockingSocket>(
   }
   let target = out.len().saturating_add(len);
   out.extend_from_slice(prefix.get(..prefix.len().min(len)).unwrap_or(&[]));
-  while out.len() < target {
-    let want = target.saturating_sub(out.len());
-    let n = read_into_spare(socket, out, want)?;
+  let filled = out.len();
+  out.resize(target, 0);
+  read_exact_at(socket, out, filled)
+}
+
+/// Fill `buf[filled..]` completely; EOF first is an error.
+fn read_exact_at<S: BlockingSocket>(
+  socket: &mut S,
+  buf: &mut Vec<u8>,
+  mut filled: usize,
+) -> Result<(), Error> {
+  while filled < buf.len() {
+    let n = read_at(socket, buf, filled, buf.len().saturating_sub(filled))?;
     if n == 0 {
       return Err(Error::Socket(SocketError::NotConnected));
     }
+    filled = filled.saturating_add(n);
   }
   Ok(())
 }
@@ -454,13 +461,9 @@ fn read_content_length<S: BlockingSocket>(
   }
   let mut body = Vec::with_capacity(len);
   body.extend_from_slice(prefix.get(..prefix.len().min(len)).unwrap_or(&[]));
-  while body.len() < len {
-    let want = len.saturating_sub(body.len());
-    let n = read_into_spare(socket, &mut body, want)?;
-    if n == 0 {
-      return Err(Error::Socket(SocketError::NotConnected));
-    }
-  }
+  let filled = body.len();
+  body.resize(len, 0);
+  read_exact_at(socket, &mut body, filled)?;
   Ok(Bytes::from(body))
 }
 
@@ -475,15 +478,18 @@ fn read_until_close<S: BlockingSocket>(
   }
   let mut body = Vec::with_capacity(prefix.len().saturating_add(BODY_READ_CHUNK));
   body.extend_from_slice(prefix);
+  let mut filled = body.len();
   loop {
-    let n = read_into_spare(socket, &mut body, BODY_READ_CHUNK)?;
+    let n = read_at(socket, &mut body, filled, BODY_READ_CHUNK)?;
     if n == 0 {
       break;
     }
-    if body.len() > max_body {
+    filled = filled.saturating_add(n);
+    if filled > max_body {
       return Err(Error::BodyExceedsLimit(max_body));
     }
   }
+  body.truncate(filled);
   Ok(into_exact_bytes(body))
 }
 
@@ -503,12 +509,13 @@ fn read_chunked<S: BlockingSocket>(
   let mut decoder = ChunkedDecoder::new();
   let mut buf: Vec<u8> = Vec::new();
   buf.extend_from_slice(prefix);
-  // `buf[..dlen]` is decoded payload; `buf[pos..]` is wire not yet parsed.
+  // `buf[..dlen]` is decoded payload; `buf[pos..end]` is wire not yet parsed.
   let mut dlen = 0usize;
   let mut pos = 0usize;
+  let mut end = buf.len();
 
   loop {
-    let step = match decoder.step(buf.get(pos..).unwrap_or(&[])) {
+    let step = match decoder.step(buf.get(pos..end).unwrap_or(&[])) {
       Ok(step) => step,
       Err(e) => {
         *reusable = false;
@@ -528,8 +535,8 @@ fn read_chunked<S: BlockingSocket>(
           return Err(Error::BodyExceedsLimit(max_body));
         }
       },
-      Step::Done { end } => {
-        if pos.saturating_add(end) < buf.len() {
+      Step::Done { end: done } => {
+        if pos.saturating_add(done) < end {
           // Bytes past the chunked message cannot be unread; do not pool.
           *reusable = false;
         }
@@ -540,9 +547,9 @@ fn read_chunked<S: BlockingSocket>(
         pos = pos.saturating_add(consumed);
         // Slide the (small) unparsed framing tail down onto the payload end.
         if pos > dlen {
-          let tail = buf.len().saturating_sub(pos);
-          buf.copy_within(pos.., dlen);
-          buf.truncate(dlen.saturating_add(tail));
+          let tail = end.saturating_sub(pos);
+          buf.copy_within(pos..end, dlen);
+          end = dlen.saturating_add(tail);
           pos = dlen;
         }
         // Size the next read from the chunk still owed (bounded by the cap).
@@ -552,12 +559,13 @@ fn read_chunked<S: BlockingSocket>(
           .max(BODY_READ_CHUNK)
           .min(budget)
           .max(1);
-        let n = read_into_spare(socket, &mut buf, want)?;
+        let n = read_at(socket, &mut buf, end, want)?;
         if n == 0 {
           return Err(Error::Socket(SocketError::NotConnected));
         }
+        end = end.saturating_add(n);
         // Cap unparsed wire remainder too.
-        if buf.len().saturating_sub(dlen) > max_body {
+        if end.saturating_sub(dlen) > max_body {
           *reusable = false;
           return Err(Error::BodyExceedsLimit(max_body));
         }

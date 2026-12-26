@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-25
+
+### Security
+
+- Soundness: receive buffers are zero-initialized before being passed to
+  `BlockingSocket::read`. Previously (including 0.1.1) uninitialized heap memory
+  was exposed, so a custom adapter written in safe code that over-reported its
+  read count, or read from the buffer, caused undefined behavior and could leak
+  stale heap contents into a response body. The built-in `OsBlockingSocket` was
+  not affected.
+- `cookie-jar`: a server could panic the client with a `Set-Cookie` header
+  containing non-ASCII text in the cookie name or `Expires` month (including in
+  0.1.1).
+
 ### Changed
 
 - **One heap allocation per typical GET.** Loopback `GET` (dhat): 23 → 1 client

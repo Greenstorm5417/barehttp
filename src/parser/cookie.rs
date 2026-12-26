@@ -437,22 +437,20 @@ fn parse_day_of_month(token: &str) -> Option<u8> {
 
 fn parse_month(token: &str) -> Option<u8> {
   let lower = token.to_ascii_lowercase();
-  if lower.len() < 3 {
-    return None;
-  }
-  match &lower[..3] {
-    "jan" => Some(1),
-    "feb" => Some(2),
-    "mar" => Some(3),
-    "apr" => Some(4),
-    "may" => Some(5),
-    "jun" => Some(6),
-    "jul" => Some(7),
-    "aug" => Some(8),
-    "sep" => Some(9),
-    "oct" => Some(10),
-    "nov" => Some(11),
-    "dec" => Some(12),
+  // Byte slice: index 3 may fall inside a multi-byte char.
+  match lower.as_bytes().get(..3)? {
+    b"jan" => Some(1),
+    b"feb" => Some(2),
+    b"mar" => Some(3),
+    b"apr" => Some(4),
+    b"may" => Some(5),
+    b"jun" => Some(6),
+    b"jul" => Some(7),
+    b"aug" => Some(8),
+    b"sep" => Some(9),
+    b"oct" => Some(10),
+    b"nov" => Some(11),
+    b"dec" => Some(12),
     _ => None,
   }
 }

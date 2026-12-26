@@ -701,7 +701,11 @@ fn name_has_prefix(
   name: &str,
   prefix: &str,
 ) -> bool {
-  name.len() >= prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+  // Byte comparison: `prefix.len()` may fall inside a multi-byte char of `name`.
+  name
+    .as_bytes()
+    .get(..prefix.len())
+    .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 fn path_matches(
@@ -1017,6 +1021,22 @@ mod tests {
       .expect("uri");
     assert_eq!(store.request_cookie_header("http://example.com/"), "");
     assert_eq!(store.iter().len(), 0);
+  }
+
+  /// Server-controlled text must never panic on a char boundary.
+  #[test]
+  fn non_ascii_set_cookie_does_not_panic() {
+    let jar = CookieStore::new();
+    for header in [
+      "abcdef\u{fffd}x=1",
+      "__Secur\u{e9}-a=1",
+      "a=1; Expires=Wed, 09 ab\u{20ac} 2030 10:00:00 GMT",
+      "b=2; Expires=a\u{e9}b",
+    ] {
+      jar
+        .store_response_cookies("http://example.com/", [header])
+        .expect("valid request uri");
+    }
   }
 
   #[test]
