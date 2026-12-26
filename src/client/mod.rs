@@ -11,6 +11,7 @@ use crate::parser::uri::Uri;
 use crate::parser::{HeadOptions, RequestHead};
 use crate::request_builder::ClientRequestBuilder;
 use crate::socket::{BlockingSocket, BlockingSocketFactory};
+use crate::transport::connection::{Connection, prepare_socket};
 use crate::transport::{ConnectionPool, PoolKeyRef, RawResponse};
 use crate::util::{HostText, host_text};
 use alloc::borrow::Cow;
@@ -187,7 +188,7 @@ where
 
   /// Redirect loop; each hop connect / write / read.
   ///
-  /// Body is copied once into an owned buffer (needed for redirect replay).
+  /// The body is borrowed for the whole call (redirect hops included), never copied.
   /// Pass `None::<&[u8]>` when there is no body.
   ///
   /// # Errors
@@ -206,11 +207,12 @@ where
 
   /// [`Self::request`] with a caller-supplied config.
   ///
-  /// Body is copied once into an owned buffer (needed for redirect replay).
+  /// The body is borrowed for the whole call (redirect hops included), never copied.
   /// Pass `None::<&[u8]>` when there is no body.
   ///
   /// # Errors
   /// Same as [`Self::request`].
+  #[allow(clippy::needless_pass_by_value)] // public signature; callers pass `&T` or `T`
   pub fn request_with_config(
     &self,
     config: &Config,
@@ -219,28 +221,27 @@ where
     custom_headers: &Headers,
     body: Option<impl AsRef<[u8]>>,
   ) -> Result<Response, Error> {
-    // Public `&[u8]` / `AsRef` cannot move a `Vec`: one `to_vec` is the API cost.
-    // Builder path moves an owned body into `request_with_config_owned` (no second copy).
-    self.request_with_config_owned(
+    self.request_with_config_cow(
       config,
       method,
       url.as_ref(),
       Cow::Borrowed(custom_headers),
-      body.map(|b| b.as_ref().to_vec()),
+      body.as_ref().map(|b| Cow::Borrowed(b.as_ref())),
     )
   }
 
   /// Like [`Self::request_with_config`], with headers borrowed or owned (the map
-  /// is only copied if a redirect has to strip fields) and an owned body.
+  /// is only copied if a redirect has to strip fields) and a body that is either.
   ///
-  /// Redirect hops reuse the same `Option<Vec<u8>>` in place (borrow for send, never re-copy).
-  pub(crate) fn request_with_config_owned(
+  /// Every hop sends from the same buffer; an owned one is freed as soon as a
+  /// redirect drops the body.
+  pub(crate) fn request_with_config_cow(
     &self,
     config: &Config,
     method: Method,
     url: &str,
     mut current_headers: Cow<'_, Headers>,
-    body: Option<Vec<u8>>,
+    body: Option<Cow<'_, [u8]>>,
   ) -> Result<Response, Error> {
     // No tunnel / authority-form yet (RFC 9112 §3.2.3 / §9.3.6).
     if matches!(method, Method::Connect) {
@@ -253,7 +254,7 @@ where
 
     let mut current_url = Cow::Borrowed(url);
     let mut current_method = method;
-    // One owned body buffer for the whole redirect chain (send borrows; hops mutate in place).
+    // One body buffer for the whole redirect chain (send borrows; hops only ever drop it).
     let mut current_body = body;
     let mut visited_urls: Vec<String> = Vec::new();
     let mut redirect_count = 0_u32;
@@ -432,7 +433,7 @@ const fn is_followable_redirect(status: u16) -> bool {
 /// Method / body rules match ureq (`ureq_proto` redirect):
 /// - 301/302/303: GET/HEAD keep method; all others become GET with no body.
 /// - 307/308: GET/HEAD keep method; POST/PUT/PATCH/DELETE -> [`Error::RedirectFailed`].
-pub fn follow_redirect(
+pub fn follow_redirect<B>(
   config: &Config,
   visited_urls: &mut Vec<String>,
   redirect_count: &mut u32,
@@ -440,7 +441,7 @@ pub fn follow_redirect(
   current_uri: &Uri,
   current_url: &str,
   current_method: &Method,
-  current_body: &mut Option<Vec<u8>>,
+  current_body: &mut Option<B>,
 ) -> Result<Option<(String, Method)>, Error> {
   // `max_redirects == 0` means do not follow (return the redirect response).
   if config.max_redirects() == 0 || !is_followable_redirect(response.status_code()) {
@@ -472,10 +473,10 @@ pub fn follow_redirect(
   Ok(Some((next_url, next_method)))
 }
 
-fn redirect_method_and_body(
+fn redirect_method_and_body<B>(
   status: u16,
   method: &Method,
-  body: &mut Option<Vec<u8>>,
+  body: &mut Option<B>,
 ) -> Result<Method, Error> {
   match status {
     307 | 308 => {
@@ -534,6 +535,9 @@ where
   }
 }
 
+/// Never inlined: `execute` calls it twice, and each copy would add another
+/// connection scratch buffer to that frame.
+#[inline(never)]
 fn try_one_hop<S, D>(
   dns: &D,
   config: &Config,
@@ -549,7 +553,13 @@ where
   S: BlockingSocket + BlockingSocketFactory,
   D: DnsResolver,
 {
-  let mut conn = crate::transport::connection::connect_host(socket, dns, uri, host, config, reused)?;
+  prepare_socket(socket, dns, uri, host, config, reused)?;
+  // Built in place: returning it from a fallible call would hold its scratch twice.
+  let mut conn = Connection::new(
+    socket,
+    config.max_response_header_size(),
+    config.max_response_body_size(),
+  );
   conn.send_head(head, body.unwrap_or(&[]))?;
   let raw = conn.read_raw_response(method != &Method::Head)?;
   Ok((raw, conn.is_reusable()))

@@ -174,3 +174,43 @@ pub fn bench_client() -> HttpClient<barehttp::OsBlockingSocket, barehttp::OsDnsR
       .build(),
   )
 }
+
+/// JSON-array API body of at least `min_len` bytes: mixed keys, numbers and
+/// high-entropy ids, so it compresses like real traffic (dynamic Huffman blocks).
+#[allow(dead_code)]
+pub fn json_body(min_len: usize) -> Vec<u8> {
+  const WORDS: [&str; 8] = [
+    "alpha", "widget", "order", "pending", "shipped", "customer", "express", "invoice",
+  ];
+  let mut state = 42u64;
+  let mut next = move || {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    state
+  };
+  let mut out = String::from("[");
+  let mut id = 0u32;
+  while out.len() < min_len {
+    id += 1;
+    let r = next();
+    let name = WORDS[(r >> 20) as usize % WORDS.len()];
+    let status = WORDS[(r >> 30) as usize % WORDS.len()];
+    let price = r % 10_000;
+    out.push_str(&format!(
+      "{{\"id\":{id},\"uuid\":\"{r:016x}\",\"name\":\"{name}\",\"status\":\"{status}\",\"price\":{price}}},"
+    ));
+  }
+  out.pop();
+  out.push(']');
+  out.into_bytes()
+}
+
+/// [`json_body`] as a gzip member (level 6, like typical servers).
+#[allow(dead_code)]
+pub fn gzip_json(min_len: usize) -> Vec<u8> {
+  use std::io::Write;
+  let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+  enc.write_all(&json_body(min_len)).unwrap();
+  enc.finish().unwrap()
+}

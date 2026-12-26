@@ -25,6 +25,9 @@ pub const SCRATCH_LEN: usize = 4096;
 /// Read size for until-close / chunked bodies when nothing better is known.
 const BODY_READ_CHUNK: usize = 8192;
 
+/// Most bytes zeroed for one read, however large a chunk the peer announces.
+const BODY_READ_MAX: usize = 64 * 1024;
+
 /// Status line plus headers and body bytes, before client redirect/status policy.
 #[derive(Debug, Clone)]
 pub struct RawResponse {
@@ -387,9 +390,23 @@ fn read_at<S: BlockingSocket>(
 ) -> Result<usize, Error> {
   let end = filled.saturating_add(max);
   if buf.len() < end {
+    reserve_tight(buf, end);
     buf.resize(end, 0);
   }
   read_socket(socket, buf.get_mut(filled..end).unwrap_or(&mut []))
+}
+
+/// Room for `total` bytes, growing by at least half rather than `Vec`'s
+/// doubling: less slack while a body of unknown size arrives, still amortized.
+fn reserve_tight(
+  buf: &mut Vec<u8>,
+  total: usize,
+) {
+  let cap = buf.capacity();
+  if total > cap {
+    let target = total.max(cap.saturating_add(cap >> 1));
+    buf.reserve_exact(target.saturating_sub(buf.len()));
+  }
 }
 
 /// `Vec` → `Bytes` without a shared-header allocation or retained slack.
@@ -459,10 +476,13 @@ fn read_content_length<S: BlockingSocket>(
   if len == 0 {
     return Ok(Bytes::new());
   }
-  let mut body = Vec::with_capacity(len);
-  body.extend_from_slice(prefix.get(..prefix.len().min(len)).unwrap_or(&[]));
-  let filled = body.len();
-  body.resize(len, 0);
+  // Zeroed by the allocator: for large bodies the OS hands out pages only as
+  // bytes arrive, so an advertised length alone costs no memory.
+  let mut body = alloc::vec![0u8; len];
+  let filled = prefix.len().min(len);
+  if let (Some(dst), Some(src)) = (body.get_mut(..filled), prefix.get(..filled)) {
+    dst.copy_from_slice(src);
+  }
   read_exact_at(socket, &mut body, filled)?;
   Ok(Bytes::from(body))
 }
@@ -559,7 +579,9 @@ fn read_chunked<S: BlockingSocket>(
           .max(BODY_READ_CHUNK)
           .min(budget)
           .max(1);
-        let n = read_at(socket, &mut buf, end, want)?;
+        // Reserve for the whole chunk, but touch only what one read can fill.
+        reserve_tight(&mut buf, end.saturating_add(want));
+        let n = read_at(socket, &mut buf, end, want.min(BODY_READ_MAX))?;
         if n == 0 {
           return Err(Error::Socket(SocketError::NotConnected));
         }
@@ -649,22 +671,27 @@ where
   D: DnsResolver,
 {
   let host = crate::util::host_text(uri);
-  connect_host(socket, dns, uri, &host, config, reused)
+  prepare_socket(socket, dns, uri, &host, config, reused)?;
+  Ok(Connection::new(
+    socket,
+    config.max_response_header_size(),
+    config.max_response_body_size(),
+  ))
 }
 
-/// Like [`connect`], with the hop host text already computed by the caller
-/// (shared with the `Host` header; no per-hop SNI formatting).
+/// Connect `socket` unless `reused`, then apply the I/O timeouts. The hop host
+/// text is computed by the caller (shared with the `Host` header).
 ///
 /// # Errors
 /// [`Error::InvalidUrl`], [`Error::Dns`], or [`Error::Socket`].
-pub fn connect_host<'a, S, D>(
-  socket: &'a mut S,
+pub fn prepare_socket<S, D>(
+  socket: &mut S,
   dns: &D,
   uri: &Uri,
   host: &HostText<'_>,
   config: &Config,
   reused: bool,
-) -> Result<Connection<'a, S>, Error>
+) -> Result<(), Error>
 where
   S: BlockingSocket,
   D: DnsResolver,
@@ -711,12 +738,7 @@ where
     }
   }
 
-  apply_io_timeouts(socket, config)?;
-  Ok(Connection::new(
-    socket,
-    config.max_response_header_size(),
-    config.max_response_body_size(),
-  ))
+  apply_io_timeouts(socket, config)
 }
 
 fn apply_io_timeouts<S: BlockingSocket>(

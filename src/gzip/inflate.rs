@@ -1,21 +1,32 @@
 //! Raw DEFLATE inflate (RFC 1951).
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_lossless)] // DEFLATE bit widths / symbol ranges are RFC-bounded
-
 use super::DecompressError;
 use super::bit::BitReader;
-use super::crc32::update_crc;
-use super::fixed_tables::{FIXED_DIST_MAX_BITS, FIXED_DIST_TABLE, FIXED_LIT_MAX_BITS, FIXED_LIT_TABLE};
-use super::huffman::{HuffmanDecoder, HuffmanPool};
+use super::huffman::{self, DynamicTables, END_OF_BLOCK, EXCEPTIONAL, LITERAL, SUBTABLE, Table, total_bits, value};
 use alloc::vec::Vec;
 
-/// Sliding window size (RFC 1951 §2).
-const WINDOW: usize = 32_768;
+/// Code-length alphabet order (RFC 1951 §3.2.7).
+const CL_ORDER: [u8; 19] = [
+  16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+/// Longest match (RFC 1951 §3.2.5).
+const MAX_MATCH: usize = 258;
+/// Matches are copied in blocks of this size, possibly overshooting their end.
+const COPY_BLOCK: usize = 16;
+/// Output room one [`decode_fast`] step may touch: two literals, a match, overshoot.
+const FAST_ROOM: usize = 2 + MAX_MATCH + COPY_BLOCK;
+/// Input bytes one [`decode_fast`] step may load (two 8-byte refills).
+const FAST_INPUT: usize = 16;
+
+/// Output is zero-initialised this much at a time, just ahead of the decoder:
+/// the memory is still in cache when it is overwritten, and a lying size hint
+/// cannot make us touch pages the stream never fills.
+const WINDOW_STEP: usize = 32 * 1024;
 
 /// Heuristic output capacity. Tiny members stay small; typical HTTP gzip is
 /// well under 32:1, so larger members skip realloc during literal/match copies.
-#[inline]
-fn inflate_out_capacity(
+fn initial_capacity(
   data_len: usize,
   max_out: usize,
   hint: Option<usize>,
@@ -34,516 +45,468 @@ fn inflate_out_capacity(
   } else {
     data_len.saturating_mul(32).max(256)
   };
-  scaled.min(max_out).min(WINDOW.saturating_mul(2))
+  scaled.min(max_out).min(64 * 1024)
 }
 
-/// Stack buffer for consecutive Huffman literals before one `extend`.
-const LIT_BATCH: usize = 64;
-
-/// Length base for codes 257..=285 (RFC 1951 §3.2.5).
-const LENGTH_BASE: [u16; 29] = [
-  3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
-];
-/// Extra bits for length codes 257..=285.
-const LENGTH_EXTRA: [u8; 29] = [
-  0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-];
-
-/// Distance base for codes 0..=29 (RFC 1951 §3.2.5).
-const DIST_BASE: [u16; 30] = [
-  1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
-  8193, 12289, 16385, 24577,
-];
-/// Extra bits for distance codes 0..=29.
-const DIST_EXTRA: [u8; 30] = [
-  0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
-];
-
-/// Code-length alphabet order (RFC 1951 §3.2.7).
-const CL_ORDER: [u8; 19] = [
-  16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-];
-
-/// Running output checksum updated as inflate emits bytes (no full post-pass).
-pub(super) enum RunningChecksum {
-  /// Raw DEFLATE — no trailer check.
-  None,
-  /// Gzip member CRC-32 (init `0`; `update_crc` pre/post-conditions).
-  Crc(u32),
-  /// Zlib Adler-32 (RFC 1950). `pending` = bytes since last `% 65521`.
-  Adler { a: u32, b: u32, pending: usize },
+/// Decoded bytes are `buf[..pos]`; the rest of `buf` is zeroed scratch.
+struct Output<'a> {
+  buf: &'a mut Vec<u8>,
+  pos: usize,
+  max: usize,
 }
 
-impl RunningChecksum {
-  pub(super) const fn crc() -> Self {
-    Self::Crc(0)
+impl Output<'_> {
+  /// Make `buf[pos..pos + n]` writable, or fail if that would pass the limit.
+  #[inline]
+  fn reserve(
+    &mut self,
+    n: usize,
+  ) -> Result<(), DecompressError> {
+    if n > self.buf.len() - self.pos {
+      self.grow(n)?;
+    }
+    Ok(())
   }
 
-  pub(super) const fn adler() -> Self {
-    Self::Adler { a: 1, b: 0, pending: 0 }
+  #[cold]
+  fn grow(
+    &mut self,
+    n: usize,
+  ) -> Result<(), DecompressError> {
+    if n > self.max - self.pos {
+      return Err(DecompressError::LimitExceeded);
+    }
+    let need = self.pos + n;
+    let cap = self.buf.capacity();
+    if need > cap {
+      // Half again, not `Vec`'s doubling: less slack, and never past the limit.
+      let target = need.max((cap + (cap >> 1)).min(self.max));
+      self.buf.reserve_exact(target - self.buf.len());
+    }
+    self.extend_window(need);
+    Ok(())
+  }
+
+  /// Zero up to [`WINDOW_STEP`] more bytes (at least up to `need`) of capacity.
+  fn extend_window(
+    &mut self,
+    need: usize,
+  ) {
+    let len = (self.buf.len() + WINDOW_STEP)
+      .min(self.buf.capacity())
+      .min(self.max)
+      .max(need);
+    self.buf.resize(len, 0);
+  }
+
+  fn push_slice(
+    &mut self,
+    bytes: &[u8],
+  ) -> Result<(), DecompressError> {
+    self.reserve(bytes.len())?;
+    let end = self.pos + bytes.len();
+    if let Some(dst) = self.buf.get_mut(self.pos..end) {
+      dst.copy_from_slice(bytes);
+    }
+    self.pos = end;
+    Ok(())
   }
 
   #[inline]
-  fn update(
+  fn push(
     &mut self,
-    data: &[u8],
-  ) {
-    match self {
-      Self::None => {},
-      Self::Crc(c) => *c = update_crc(*c, data),
-      Self::Adler { a, b, pending } => update_adler(a, b, pending, data),
+    byte: u8,
+  ) -> Result<(), DecompressError> {
+    self.reserve(1)?;
+    if let Some(slot) = self.buf.get_mut(self.pos) {
+      *slot = byte;
     }
+    self.pos += 1;
+    Ok(())
   }
 
-  /// Finished CRC-32 value (gzip trailer).
-  pub(super) const fn crc_value(self) -> u32 {
-    match self {
-      Self::Crc(c) => c,
-      _ => 0,
+  /// Copy a match, overshooting its end only within the zeroed scratch.
+  fn copy_match(
+    &mut self,
+    distance: usize,
+    length: usize,
+  ) -> Result<(), DecompressError> {
+    let src = self
+      .pos
+      .checked_sub(distance)
+      .ok_or(DecompressError::InvalidInput)?;
+    self.reserve(length)?;
+    if self.buf.len() - self.pos >= length + COPY_BLOCK {
+      copy_match_fast(self.buf, self.pos, distance, length);
+      self.pos += length;
+      return Ok(());
     }
-  }
-
-  /// Finished Adler-32 value (zlib trailer).
-  pub(super) const fn adler_value(self) -> u32 {
-    match self {
-      Self::Adler { a, b, .. } => {
-        const MOD: u32 = 65_521;
-        ((b % MOD) << 16) | (a % MOD)
-      },
-      _ => 1,
+    // `buf[src..pos]` repeats with period `distance`, so each round may copy
+    // everything written so far.
+    let end = self.pos + length;
+    while self.pos < end {
+      let n = (self.pos - src).min(end - self.pos);
+      self.buf.copy_within(src..src + n, self.pos);
+      self.pos += n;
     }
-  }
-}
-
-/// Adler-32 inner update (RFC 1950 / zlib `NMAX` deferral of `% 65521`).
-#[allow(clippy::integer_division)] // Adler-32 uses mod 65521
-#[inline]
-fn update_adler(
-  a: &mut u32,
-  b: &mut u32,
-  pending: &mut usize,
-  data: &[u8],
-) {
-  const MOD: u32 = 65_521;
-  const NMAX: usize = 5552;
-  for &byte in data {
-    *a += u32::from(byte);
-    *b += *a;
-    *pending += 1;
-    if *pending >= NMAX {
-      *a %= MOD;
-      *b %= MOD;
-      *pending = 0;
-    }
+    Ok(())
   }
 }
 
-/// Inflate a raw DEFLATE stream. Returns `(output, bytes_consumed)`.
+/// Inflate a raw DEFLATE stream into `out` (cleared first; capacity reused).
 ///
-/// Allocating entry used by the public `decompress_*` APIs (Callgrind-sensitive).
-pub(super) fn inflate_owned(
-  data: &[u8],
-  max_out: usize,
-  checksum: &mut RunningChecksum,
-  hint: Option<usize>,
-) -> Result<(Vec<u8>, usize), DecompressError> {
-  let mut bits = BitReader::new(data);
-  // Exact (hinted) or heuristic capacity: avoid realloc churn on typical bodies.
-  let mut out = Vec::with_capacity(inflate_out_capacity(data.len(), max_out, hint));
-  // Lazy: fixed/stored-only members never touch the dynamic Huffman pool.
-  let mut huff_pool: Option<HuffmanPool> = None;
-  loop {
-    let bfinal = bits.get_bits(1)?;
-    let btype = bits.get_bits(2)?;
-    match btype {
-      0 => inflate_stored(&mut bits, &mut out, max_out, checksum)?,
-      1 => inflate_fixed(&mut bits, &mut out, max_out, checksum)?,
-      2 => {
-        let pool = huff_pool.get_or_insert_with(HuffmanPool::new);
-        let (lit, dist) = read_dynamic_trees(&mut bits, pool)?;
-        inflate_compressed(&mut bits, &mut out, max_out, checksum, &lit, &dist)?;
-        pool.recycle_pair(lit, dist);
-      },
-      _ => return Err(DecompressError::InvalidInput),
-    }
-    if bfinal != 0 {
-      break;
-    }
-  }
-  bits.align_to_byte();
-  Ok((out, bits.byte_pos()))
-}
-
-/// Inflate a raw DEFLATE stream into `out` (cleared first when reusing capacity).
-///
-/// Returns bytes of `data` consumed. On error, `out` may hold a partial payload —
-/// callers that reuse the buffer should `clear` before the next attempt if they
-/// do not already call this again (which clears / reallocates).
+/// Returns bytes of `data` consumed. `hint` is an untrusted guess at the output
+/// size. On error `out` may hold a partial payload.
 pub(super) fn inflate(
   data: &[u8],
   max_out: usize,
-  checksum: &mut RunningChecksum,
   out: &mut Vec<u8>,
   hint: Option<usize>,
 ) -> Result<usize, DecompressError> {
+  out.clear();
+  out.reserve_exact(initial_capacity(data.len(), max_out, hint));
+  let mut output = Output {
+    buf: out,
+    pos: 0,
+    max: max_out,
+  };
+  let result = inflate_blocks(data, &mut output);
+  let len = output.pos;
+  out.truncate(len);
+  result
+}
+
+fn inflate_blocks(
+  data: &[u8],
+  out: &mut Output<'_>,
+) -> Result<usize, DecompressError> {
   let mut bits = BitReader::new(data);
-  // Exact (hinted) or heuristic capacity: avoid realloc churn on typical bodies.
-  let guess = inflate_out_capacity(data.len(), max_out, hint);
-  // Fresh buffer: `with_capacity` matches [`inflate_owned`].
-  // Reused buffer: clear + reserve keeps pooled capacity.
-  if out.capacity() == 0 {
-    *out = Vec::with_capacity(guess);
-  } else {
-    out.clear();
-    out.reserve(guess);
-  }
-  // Lazy: fixed/stored-only members never touch the dynamic Huffman pool.
-  let mut huff_pool: Option<HuffmanPool> = None;
+  // Lazy: fixed/stored-only members never allocate dynamic tables.
+  let mut tables: Option<DynamicTables> = None;
   loop {
-    let bfinal = bits.get_bits(1)?;
-    let btype = bits.get_bits(2)?;
-    match btype {
-      0 => inflate_stored(&mut bits, out, max_out, checksum)?,
-      1 => inflate_fixed(&mut bits, out, max_out, checksum)?,
+    let last = bits.get_bits(1)? != 0;
+    match bits.get_bits(2)? {
+      0 => inflate_stored(&mut bits, out)?,
+      1 => {
+        let (lit, dist) = huffman::FIXED;
+        inflate_compressed(&mut bits, out, lit, dist)?;
+      },
       2 => {
-        let pool = huff_pool.get_or_insert_with(HuffmanPool::new);
-        let (lit, dist) = read_dynamic_trees(&mut bits, pool)?;
-        inflate_compressed(&mut bits, out, max_out, checksum, &lit, &dist)?;
-        pool.recycle_pair(lit, dist);
+        let storage = tables.get_or_insert_with(DynamicTables::new);
+        let (lit, dist) = read_dynamic_tables(&mut bits, storage)?;
+        inflate_compressed(&mut bits, out, lit, dist)?;
       },
       _ => return Err(DecompressError::InvalidInput),
     }
-    if bfinal != 0 {
-      break;
+    if last {
+      bits.align_to_byte();
+      return Ok(bits.byte_pos());
     }
   }
-  bits.align_to_byte();
-  Ok(bits.byte_pos())
 }
 
 fn inflate_stored(
   bits: &mut BitReader<'_>,
-  out: &mut Vec<u8>,
-  max_out: usize,
-  checksum: &mut RunningChecksum,
+  out: &mut Output<'_>,
 ) -> Result<(), DecompressError> {
-  bits.align_to_byte();
-  let len_lo = u16::from(bits.get_aligned_byte()?);
-  let len_hi = u16::from(bits.get_aligned_byte()?);
-  let nlen_lo = u16::from(bits.get_aligned_byte()?);
-  let nlen_hi = u16::from(bits.get_aligned_byte()?);
-  let len = len_lo | (len_hi << 8);
-  let nlen = nlen_lo | (nlen_hi << 8);
-  if nlen != (len ^ 0xffff) {
+  let &[l0, l1, n0, n1] = bits.take_bytes(4)? else {
+    return Err(DecompressError::InvalidInput);
+  };
+  let stored_len = u16::from_le_bytes([l0, l1]);
+  if stored_len != !u16::from_le_bytes([n0, n1]) {
     return Err(DecompressError::InvalidInput);
   }
-  let start = out.len();
-  bits.copy_aligned_bytes(out, usize::from(len), max_out)?;
-  checksum.update(out.get(start..).unwrap_or(&[]));
-  Ok(())
+  let len = usize::from(stored_len);
+  // Limit before input: an over-long block is `LimitExceeded` even if truncated.
+  if len > out.max - out.pos {
+    return Err(DecompressError::LimitExceeded);
+  }
+  out.push_slice(bits.take_bytes(len)?)
 }
 
-/// Fixed Huffman block: static tables, no enum dispatch on every symbol.
-fn inflate_fixed(
+/// Dynamic block header (RFC 1951 §3.2.7).
+fn read_dynamic_tables<'t>(
   bits: &mut BitReader<'_>,
-  out: &mut Vec<u8>,
-  max_out: usize,
-  checksum: &mut RunningChecksum,
-) -> Result<(), DecompressError> {
-  // Streaming CRC/Adler: batch literals to amortize `extend` + checksum updates.
-  // Owned decompress uses `RunningChecksum::None` + a post-pass CRC — match the
-  // pre-arena `out.push` path so tiny fixed members (Callgrind `hello`) stay hot.
-  if matches!(checksum, RunningChecksum::None) {
-    return inflate_fixed_push(bits, out, max_out);
-  }
-  let mut lit_buf = [0u8; LIT_BATCH];
-  let mut lit_n = 0usize;
-  loop {
-    let sym = HuffmanDecoder::decode_static(&FIXED_LIT_TABLE, FIXED_LIT_MAX_BITS, bits)?;
-    if sym < 256 {
-      #[allow(clippy::cast_possible_truncation)] // sym < 256
-      let byte = sym as u8;
-      if lit_n == LIT_BATCH {
-        flush_literals(out, max_out, checksum, &lit_buf, &mut lit_n)?;
-      }
-      if let Some(slot) = lit_buf.get_mut(lit_n) {
-        *slot = byte;
-        lit_n += 1;
-      }
-      continue;
-    }
-    flush_literals(out, max_out, checksum, &lit_buf, &mut lit_n)?;
-    if sym == 256 {
-      return Ok(());
-    }
-    if sym > 285 {
-      return Err(DecompressError::InvalidInput);
-    }
-    let (base_len, extra_len) = length_base_extra(sym)?;
-    let len = base_len + bits.get_bits(extra_len)? as u16;
-    let dsym = HuffmanDecoder::decode_static(&FIXED_DIST_TABLE, FIXED_DIST_MAX_BITS, bits)?;
-    if dsym > 29 {
-      return Err(DecompressError::InvalidInput);
-    }
-    let (base_dist, extra_dist) = dist_base_extra(dsym)?;
-    let distance = base_dist + bits.get_bits(extra_dist)? as u16;
-    copy_match(out, max_out, checksum, usize::from(distance), usize::from(len))?;
-  }
-}
+  tables: &'t mut DynamicTables,
+) -> Result<(Table<'t>, Table<'t>), DecompressError> {
+  let lit_n = bits.get_bits(5)? + 257;
+  let total = lit_n + bits.get_bits(5)? + 1;
+  let cl_n = bits.get_bits(4)? + 4;
 
-/// Fixed Huffman with direct `push` (no literal batch / checksum) — owned API path.
-fn inflate_fixed_push(
-  bits: &mut BitReader<'_>,
-  out: &mut Vec<u8>,
-  max_out: usize,
-) -> Result<(), DecompressError> {
-  loop {
-    let sym = HuffmanDecoder::decode_static(&FIXED_LIT_TABLE, FIXED_LIT_MAX_BITS, bits)?;
-    if sym < 256 {
-      if out.len() >= max_out {
-        return Err(DecompressError::LimitExceeded);
-      }
-      #[allow(clippy::cast_possible_truncation)] // sym < 256
-      out.push(sym as u8);
-      continue;
-    }
-    if sym == 256 {
-      return Ok(());
-    }
-    if sym > 285 {
-      return Err(DecompressError::InvalidInput);
-    }
-    let (base_len, extra_len) = length_base_extra(sym)?;
-    let len = base_len + bits.get_bits(extra_len)? as u16;
-    let dsym = HuffmanDecoder::decode_static(&FIXED_DIST_TABLE, FIXED_DIST_MAX_BITS, bits)?;
-    if dsym > 29 {
-      return Err(DecompressError::InvalidInput);
-    }
-    let (base_dist, extra_dist) = dist_base_extra(dsym)?;
-    let distance = base_dist + bits.get_bits(extra_dist)? as u16;
-    // No running checksum on this path — caller post-passes CRC/Adler.
-    let mut none = RunningChecksum::None;
-    copy_match(out, max_out, &mut none, usize::from(distance), usize::from(len))?;
-  }
-}
-
-fn read_dynamic_trees(
-  bits: &mut BitReader<'_>,
-  pool: &mut HuffmanPool,
-) -> Result<(HuffmanDecoder, HuffmanDecoder), DecompressError> {
-  // RFC 1951 §3.2.7
-  let hlit = bits.get_bits(5)? + 257;
-  let hdist = bits.get_bits(5)? + 1;
-  let hclen = bits.get_bits(4)? + 4;
-
-  let mut cl_lengths = [0u8; 19];
-  let mut i = 0u32;
-  while i < hclen {
-    let len = bits.get_bits(3)? as u8;
-    let ord = *CL_ORDER
-      .get(i as usize)
-      .ok_or(DecompressError::InvalidInput)?;
-    if let Some(slot) = cl_lengths.get_mut(usize::from(ord)) {
-      *slot = len;
-    }
-    i += 1;
-  }
-  let cl_dec = pool.take_decoder0(&cl_lengths)?;
-
-  // Max lit+dist lengths: 286 + 32 = 318. Stay on the stack — no heap for tree build.
-  let total = (hlit + hdist) as usize;
-  if total > 318 {
-    return Err(DecompressError::InvalidInput);
-  }
-  let mut all_lens = [0u8; 318];
-  let mut n = 0usize;
-  while n < total {
-    let sym = cl_dec.decode(bits)?;
-    match sym {
-      0..=15 => {
-        if let Some(slot) = all_lens.get_mut(n) {
-          *slot = sym as u8;
-        }
-        n += 1;
-      },
-      16 => {
-        let rep = (bits.get_bits(2)? + 3) as usize;
-        if n == 0 {
-          return Err(DecompressError::InvalidInput);
-        }
-        let prev = all_lens.get(n - 1).copied().unwrap_or(0);
-        if n + rep > total {
-          return Err(DecompressError::InvalidInput);
-        }
-        let end = n + rep;
-        while n < end {
-          if let Some(slot) = all_lens.get_mut(n) {
-            *slot = prev;
-          }
-          n += 1;
-        }
-      },
-      17 => {
-        let rep = (bits.get_bits(3)? + 3) as usize;
-        if n + rep > total {
-          return Err(DecompressError::InvalidInput);
-        }
-        n += rep; // already zero-filled
-      },
-      18 => {
-        let rep = (bits.get_bits(7)? + 11) as usize;
-        if n + rep > total {
-          return Err(DecompressError::InvalidInput);
-        }
-        n += rep;
-      },
-      _ => return Err(DecompressError::InvalidInput),
+  let mut cl_lens = [0u8; 19];
+  for &sym in CL_ORDER.iter().take(cl_n) {
+    let len = bits.get_bits(3)?;
+    if let Some(slot) = cl_lens.get_mut(usize::from(sym)) {
+      *slot = u8::try_from(len).unwrap_or(0);
     }
   }
-
-  let lit_n = hlit as usize;
-  let lit_lens = all_lens.get(..lit_n).ok_or(DecompressError::InvalidInput)?;
-  let dist_lens = all_lens
-    .get(lit_n..total)
+  let cl = tables
+    .code_lengths(&cl_lens)
     .ok_or(DecompressError::InvalidInput)?;
-  // Reuse cl table capacity for lit; dist takes the second pool slot.
-  pool.recycle0(cl_dec);
-  let lit = pool.take_decoder0(lit_lens)?;
-  let dist = pool.take_decoder1(dist_lens)?;
-  Ok((lit, dist))
+
+  // At most 288 literal/length and 32 distance lengths.
+  let mut lens = [0u8; 320];
+  let mut n = 0;
+  while n < total {
+    // A code and its repeat count take at most 7 + 7 bits.
+    if bits.available() < 14 {
+      bits.refill();
+    }
+    let entry = cl.root(bits.peek());
+    if entry & LITERAL == 0 || total_bits(entry) > bits.available() {
+      return Err(DecompressError::InvalidInput);
+    }
+    bits.consume(total_bits(entry));
+    let sym = literal(entry);
+    if sym < 16 {
+      if let Some(slot) = lens.get_mut(n) {
+        *slot = sym;
+      }
+      n += 1;
+      continue;
+    }
+    let (len, repeat) = match sym {
+      16 => {
+        let prev = n.checked_sub(1).and_then(|p| lens.get(p).copied());
+        (prev.ok_or(DecompressError::InvalidInput)?, bits.get_bits(2)? + 3)
+      },
+      17 => (0, bits.get_bits(3)? + 3),
+      _ => (0, bits.get_bits(7)? + 11),
+    };
+    if repeat > total - n {
+      return Err(DecompressError::InvalidInput);
+    }
+    if let Some(run) = lens.get_mut(n..n + repeat) {
+      run.fill(len);
+    }
+    n += repeat;
+  }
+
+  let (lit_lens, dist_lens) = lens
+    .get(..total)
+    .and_then(|l| l.split_at_checked(lit_n))
+    .ok_or(DecompressError::InvalidInput)?;
+  tables
+    .block(lit_lens, dist_lens)
+    .ok_or(DecompressError::InvalidInput)
 }
 
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)] // the literal is exactly bits 16..24
+const fn literal(entry: u32) -> u8 {
+  (entry >> 16) as u8
+}
+
+/// Huffman-coded block body: [`decode_fast`] while there is slack on both sides,
+/// single careful symbols near either edge.
 fn inflate_compressed(
   bits: &mut BitReader<'_>,
-  out: &mut Vec<u8>,
-  max_out: usize,
-  checksum: &mut RunningChecksum,
-  lit: &HuffmanDecoder,
-  dist: &HuffmanDecoder,
+  out: &mut Output<'_>,
+  lit: Table<'_>,
+  dist: Table<'_>,
 ) -> Result<(), DecompressError> {
-  let mut lit_buf = [0u8; LIT_BATCH];
-  let mut lit_n = 0usize;
   loop {
-    let sym = lit.decode(bits)?;
-    if sym < 256 {
-      #[allow(clippy::cast_possible_truncation)] // sym < 256
-      let byte = sym as u8;
-      if lit_n == LIT_BATCH {
-        flush_literals(out, max_out, checksum, &lit_buf, &mut lit_n)?;
-      }
-      if let Some(slot) = lit_buf.get_mut(lit_n) {
-        *slot = byte;
-        lit_n += 1;
-      }
-      continue;
+    if out.buf.len() - out.pos < FAST_ROOM && out.buf.len() < out.buf.capacity().min(out.max) {
+      out.extend_window(0);
     }
-    flush_literals(out, max_out, checksum, &lit_buf, &mut lit_n)?;
-    if sym == 256 {
+    if out.buf.len() - out.pos >= FAST_ROOM && decode_fast(bits, out.buf, &mut out.pos, lit, dist)? {
       return Ok(());
     }
-    if sym > 285 {
+
+    push_buffered_literals(bits, out, lit);
+    let entry = next_entry(bits, lit)?;
+    if entry & LITERAL != 0 {
+      bits.consume(total_bits(entry));
+      out.push(literal(entry))?;
+      continue;
+    }
+    if entry & END_OF_BLOCK != 0 {
+      bits.consume(total_bits(entry));
+      return Ok(());
+    }
+    let length = value(entry, bits.peek());
+    bits.consume(total_bits(entry));
+    let dist_entry = next_entry(bits, dist)?;
+    let distance = value(dist_entry, bits.peek());
+    bits.consume(total_bits(dist_entry));
+    out.copy_match(distance, length)?;
+  }
+}
+
+/// Literals near an edge, as long as one refill and the current window last.
+/// Small bodies are decoded almost entirely here. Anything else, errors included,
+/// is left for the caller to look up again.
+#[inline]
+fn push_buffered_literals(
+  bits: &mut BitReader<'_>,
+  out: &mut Output<'_>,
+  lit: Table<'_>,
+) {
+  bits.refill();
+  let mut entry = lit.root(bits.peek());
+  while entry & LITERAL != 0
+    && total_bits(entry) <= bits.available()
+    && let Some(slot) = out.buf.get_mut(out.pos)
+  {
+    *slot = literal(entry);
+    out.pos += 1;
+    bits.consume(total_bits(entry));
+    entry = lit.root(bits.peek());
+  }
+}
+
+/// Next valid entry, with all the bits it consumes known to be buffered.
+#[inline]
+fn next_entry(
+  bits: &mut BitReader<'_>,
+  table: Table<'_>,
+) -> Result<u32, DecompressError> {
+  bits.refill();
+  let mut entry = table.root(bits.peek());
+  if entry & SUBTABLE != 0 {
+    if total_bits(entry) > bits.available() {
       return Err(DecompressError::InvalidInput);
     }
-    let (base_len, extra_len) = length_base_extra(sym)?;
-    let len = base_len + bits.get_bits(extra_len)? as u16;
-    let dsym = dist.decode(bits)?;
-    if dsym > 29 {
+    bits.consume(total_bits(entry));
+    entry = table.sub(entry, bits.peek());
+  }
+  let unused_code = entry & (EXCEPTIONAL | END_OF_BLOCK) == EXCEPTIONAL;
+  if unused_code || total_bits(entry) > bits.available() {
+    return Err(DecompressError::InvalidInput);
+  }
+  Ok(entry)
+}
+
+/// Decode until the block ends (`true`) or input / output slack runs out (`false`).
+///
+/// No per-symbol end-of-input or limit checks: a refill leaves ≥ 56 bits, and one
+/// length + distance pair needs at most 15 + 5 + 15 + 13 = 48.
+#[allow(clippy::indexing_slicing)] // `pos + FAST_ROOM <= buf.len()` holds at the top of each step
+fn decode_fast(
+  bits_io: &mut BitReader<'_>,
+  buf: &mut [u8],
+  pos_io: &mut usize,
+  lit: Table<'_>,
+  dist: Table<'_>,
+) -> Result<bool, DecompressError> {
+  // Work on locals so the hot state lives in registers.
+  let mut bits = *bits_io;
+  let mut pos = *pos_io;
+  let mut done = false;
+  while buf.len() - pos >= FAST_ROOM && bits.has_bytes(FAST_INPUT) {
+    bits.refill_word();
+    let mut entry = lit.root(bits.peek());
+    if entry & LITERAL != 0 {
+      // Up to three literals per refill (≤ 15 bits each).
+      buf[pos] = literal(entry);
+      pos += 1;
+      bits.consume(total_bits(entry));
+      entry = lit.root(bits.peek());
+      if entry & LITERAL != 0 {
+        buf[pos] = literal(entry);
+        pos += 1;
+        bits.consume(total_bits(entry));
+        entry = lit.root(bits.peek());
+        if entry & LITERAL != 0 {
+          buf[pos] = literal(entry);
+          pos += 1;
+          bits.consume(total_bits(entry));
+          continue;
+        }
+      }
+      // Only adds bits above the ones `entry` was looked up with.
+      bits.refill_word();
+    }
+    if entry & EXCEPTIONAL != 0 {
+      if entry & SUBTABLE != 0 {
+        bits.consume(total_bits(entry));
+        entry = lit.sub(entry, bits.peek());
+        if entry & LITERAL != 0 {
+          buf[pos] = literal(entry);
+          pos += 1;
+          bits.consume(total_bits(entry));
+          continue;
+        }
+      }
+      if entry & END_OF_BLOCK != 0 {
+        bits.consume(total_bits(entry));
+        done = true;
+        break;
+      }
+      if entry & EXCEPTIONAL != 0 {
+        return Err(DecompressError::InvalidInput);
+      }
+    }
+    let length = value(entry, bits.peek());
+    bits.consume(total_bits(entry));
+
+    entry = dist.root(bits.peek());
+    if entry & EXCEPTIONAL != 0 {
+      if entry & SUBTABLE != 0 {
+        bits.consume(total_bits(entry));
+        entry = dist.sub(entry, bits.peek());
+      }
+      if entry & EXCEPTIONAL != 0 {
+        return Err(DecompressError::InvalidInput);
+      }
+    }
+    let distance = value(entry, bits.peek());
+    bits.consume(total_bits(entry));
+    if distance > pos {
       return Err(DecompressError::InvalidInput);
     }
-    let (base_dist, extra_dist) = dist_base_extra(dsym)?;
-    let distance = base_dist + bits.get_bits(extra_dist)? as u16;
-    copy_match(out, max_out, checksum, usize::from(distance), usize::from(len))?;
+    copy_match_fast(buf, pos, distance, length);
+    pos += length;
   }
+  *bits_io = bits;
+  *pos_io = pos;
+  Ok(done)
 }
 
-#[inline]
-fn flush_literals(
-  out: &mut Vec<u8>,
-  max_out: usize,
-  checksum: &mut RunningChecksum,
-  lit_buf: &[u8; LIT_BATCH],
-  lit_n: &mut usize,
-) -> Result<(), DecompressError> {
-  let n = *lit_n;
-  if n == 0 {
-    return Ok(());
-  }
-  let bytes = lit_buf.get(..n).unwrap_or(&[]);
-  emit_bytes(out, max_out, checksum, bytes)?;
-  *lit_n = 0;
-  Ok(())
-}
-
-#[inline]
-fn emit_bytes(
-  out: &mut Vec<u8>,
-  max_out: usize,
-  checksum: &mut RunningChecksum,
-  bytes: &[u8],
-) -> Result<(), DecompressError> {
-  if out.len().saturating_add(bytes.len()) > max_out {
-    return Err(DecompressError::LimitExceeded);
-  }
-  out.extend_from_slice(bytes);
-  checksum.update(bytes);
-  Ok(())
-}
-
+/// Copy a match in whole [`COPY_BLOCK`]s; may write up to `COPY_BLOCK - 1` bytes
+/// past its end, which later output overwrites.
 #[inline(always)]
-#[allow(clippy::indexing_slicing)] // idx validated: code in 257..=285
-fn length_base_extra(code: u16) -> Result<(u16, u8), DecompressError> {
-  let idx = usize::from(code - 257);
-  if idx >= 29 {
-    return Err(DecompressError::InvalidInput);
-  }
-  Ok((LENGTH_BASE[idx], LENGTH_EXTRA[idx]))
-}
-
-#[inline(always)]
-#[allow(clippy::indexing_slicing)] // idx validated: code ≤ 29
-fn dist_base_extra(code: u16) -> Result<(u16, u8), DecompressError> {
-  let idx = usize::from(code);
-  if idx >= 30 {
-    return Err(DecompressError::InvalidInput);
-  }
-  Ok((DIST_BASE[idx], DIST_EXTRA[idx]))
-}
-
-fn copy_match(
-  out: &mut Vec<u8>,
-  max_out: usize,
-  checksum: &mut RunningChecksum,
+#[allow(clippy::indexing_slicing)] // caller guarantees `distance <= pos` and FAST_ROOM
+fn copy_match_fast(
+  buf: &mut [u8],
+  pos: usize,
   distance: usize,
   length: usize,
-) -> Result<(), DecompressError> {
-  if distance == 0 || distance > out.len() || distance > WINDOW {
-    return Err(DecompressError::InvalidInput);
-  }
-  if out.len().saturating_add(length) > max_out {
-    return Err(DecompressError::LimitExceeded);
-  }
-  out.reserve(length);
-  let start = out.len();
-
-  // Hot case: RLE-style match (distance == 1) — common in repetitive HTTP bodies.
-  if distance == 1 {
-    let b = *out.last().ok_or(DecompressError::InvalidInput)?;
-    let new_len = out.len() + length;
-    out.resize(new_len, b);
-  } else if length <= distance {
-    // Non-overlapping: one extend covers the whole match.
-    let src = out.len() - distance;
-    out.extend_from_within(src..src + length);
+) {
+  let end = pos + length;
+  let mut src = pos - distance;
+  let mut dst = pos;
+  if distance >= COPY_BLOCK {
+    while dst < end {
+      let mut block = [0u8; COPY_BLOCK];
+      block.copy_from_slice(&buf[src..src + COPY_BLOCK]);
+      buf[dst..dst + COPY_BLOCK].copy_from_slice(&block);
+      src += COPY_BLOCK;
+      dst += COPY_BLOCK;
+    }
+  } else if distance == 1 {
+    // Byte runs are long in practice (blank or zeroed regions): plain memset.
+    let byte = buf[src];
+    buf[pos..end].fill(byte);
   } else {
-    // Overlapping general case: chunk by `distance` so RLE-style expansion stays correct.
-    let mut left = length;
-    while left > 0 {
-      let src = out.len() - distance;
-      let chunk = left.min(distance);
-      out.extend_from_within(src..src + chunk);
-      left -= chunk;
+    // Short period: lay out one block of the repeating pattern, then stamp it at
+    // the largest multiple of the period that fits.
+    let mut block = [0u8; COPY_BLOCK];
+    let mut step = 0;
+    while step + distance <= COPY_BLOCK {
+      step += distance;
+    }
+    let mut from = 0;
+    for slot in &mut block {
+      *slot = buf[src + from];
+      from += 1;
+      if from == distance {
+        from = 0;
+      }
+    }
+    while dst < end {
+      buf[dst..dst + COPY_BLOCK].copy_from_slice(&block);
+      dst += step;
     }
   }
-  checksum.update(out.get(start..).unwrap_or(&[]));
-  Ok(())
 }

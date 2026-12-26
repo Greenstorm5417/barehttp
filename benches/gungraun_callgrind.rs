@@ -75,10 +75,18 @@ mod gzip_benches {
   pub fn decompress(data: &[u8]) -> usize {
     black_box(decompress_gzip(black_box(data), 4096).unwrap().len())
   }
+
+  // Realistic API bodies: dynamic Huffman blocks, unlike the tiny fixtures above.
+  #[library_benchmark]
+  #[bench::json_2k(setup = support::gzip_json, args = (2_000,))]
+  #[bench::json_64k(setup = support::gzip_json, args = (64_000,))]
+  pub fn decompress_json(data: Vec<u8>) -> Vec<u8> {
+    black_box(decompress_gzip(black_box(&data), 1 << 20).unwrap())
+  }
 }
 
 #[cfg(feature = "gzip")]
-use gzip_benches::decompress as gzip_decompress;
+use gzip_benches::{decompress as gzip_decompress, decompress_json as gzip_decompress_json};
 
 /// Buffered `Response::parse`: single-pass scan + one packed arena (small bodies
 /// in its tail). Wider gate kept for allocator-noise headroom on tiny inputs.
@@ -116,7 +124,12 @@ library_benchmark_group!(
 library_benchmark_group!(
   name = hot_group,
   config = hot_regression_config(),
-  benchmarks = [parse_uri, headers_get, gzip_decompress]
+  benchmarks = [
+    parse_uri,
+    headers_get,
+    gzip_decompress,
+    gzip_decompress_json
+  ]
 );
 
 #[cfg(not(feature = "gzip"))]

@@ -2,7 +2,7 @@
 //!
 //! Network-influenced reserves live in `src/transport/connection.rs`:
 //! - Header buffer grows until `max_response_header_size` (then error).
-//! - `ContentLength(len)` checks `len > max_body` **before** `buf.reserve(bytes_needed)`.
+//! - `ContentLength(len)` checks `len > max_body` **before** allocating `len` zeroed bytes.
 //!
 //! `Vec::reserve` may abort the process on OOM (global alloc); we do not expose
 //! a fallible allocator API. With a configured `max_response_body_size`, huge

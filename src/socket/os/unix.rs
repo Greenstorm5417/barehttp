@@ -223,10 +223,12 @@ impl crate::socket::BlockingSocket for OsSocket {
     &mut self,
     timeout_ms: u32,
   ) -> Result<(), SocketError> {
-    self.read_timeout_ms = Some(timeout_ms);
-    if self.fd >= 0 {
+    // Pooled connections re-send the same value on every request: skip the syscall.
+    // Recorded only once applied, so a failed call is retried next time.
+    if self.fd >= 0 && self.read_timeout_ms != Some(timeout_ms) {
       self.apply_read_timeout(timeout_ms)?;
     }
+    self.read_timeout_ms = Some(timeout_ms);
     Ok(())
   }
 
@@ -234,10 +236,10 @@ impl crate::socket::BlockingSocket for OsSocket {
     &mut self,
     timeout_ms: u32,
   ) -> Result<(), SocketError> {
-    self.write_timeout_ms = Some(timeout_ms);
-    if self.fd >= 0 {
+    if self.fd >= 0 && self.write_timeout_ms != Some(timeout_ms) {
       self.apply_write_timeout(timeout_ms)?;
     }
+    self.write_timeout_ms = Some(timeout_ms);
     Ok(())
   }
 
@@ -515,5 +517,51 @@ impl Drop for OsSocket {
         libc::close(self.fd);
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+  #![allow(clippy::unwrap_used)]
+  use super::*;
+  use crate::socket::BlockingSocket;
+
+  fn kernel_ms(
+    s: &OsSocket,
+    option: c_int,
+  ) -> i64 {
+    let mut tv = OsSocket::timeval_from_ms(0);
+    let mut len = socklen_t::try_from(core::mem::size_of::<timeval>()).unwrap();
+    // SAFETY: `s.fd` is open; `tv` and `len` are live and sized for a `timeval`.
+    let rc = unsafe {
+      libc::getsockopt(
+        s.fd,
+        libc::SOL_SOCKET,
+        option,
+        (&raw mut tv).cast::<c_void>(),
+        &raw mut len,
+      )
+    };
+    assert_eq!(rc, 0);
+    #[allow(clippy::unnecessary_cast, clippy::cast_lossless, clippy::integer_division)]
+    // field widths differ per target
+    let ms = tv.tv_sec as i64 * 1000 + tv.tv_usec as i64 / 1000;
+    ms
+  }
+
+  /// Skipping unchanged values must never leave a stale timeout on the fd.
+  #[test]
+  fn timeouts_track_changes_and_fresh_fds() {
+    let mut s = OsSocket::new().unwrap();
+    s.recreate(libc::AF_INET).unwrap();
+    for ms in [2000, 2000, 5000, 0, 0, 2000] {
+      s.set_read_timeout(ms).unwrap();
+      s.set_write_timeout(ms + 1000).unwrap();
+      assert_eq!(kernel_ms(&s, libc::SO_RCVTIMEO), i64::from(ms));
+      assert_eq!(kernel_ms(&s, libc::SO_SNDTIMEO), i64::from(ms + 1000));
+    }
+    s.recreate(libc::AF_INET).unwrap();
+    s.set_read_timeout(2000).unwrap();
+    assert_eq!(kernel_ms(&s, libc::SO_RCVTIMEO), 2000);
   }
 }

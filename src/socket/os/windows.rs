@@ -262,10 +262,12 @@ impl crate::socket::BlockingSocket for OsSocket {
     &mut self,
     timeout_ms: u32,
   ) -> Result<(), SocketError> {
-    self.read_timeout_ms = Some(timeout_ms);
-    if self.socket != INVALID_SOCKET {
+    // Pooled connections re-send the same value on every request: skip the syscall.
+    // Recorded only once applied, so a failed call is retried next time.
+    if self.socket != INVALID_SOCKET && self.read_timeout_ms != Some(timeout_ms) {
       self.apply_read_timeout(timeout_ms)?;
     }
+    self.read_timeout_ms = Some(timeout_ms);
     Ok(())
   }
 
@@ -273,10 +275,10 @@ impl crate::socket::BlockingSocket for OsSocket {
     &mut self,
     timeout_ms: u32,
   ) -> Result<(), SocketError> {
-    self.write_timeout_ms = Some(timeout_ms);
-    if self.socket != INVALID_SOCKET {
+    if self.socket != INVALID_SOCKET && self.write_timeout_ms != Some(timeout_ms) {
       self.apply_write_timeout(timeout_ms)?;
     }
+    self.write_timeout_ms = Some(timeout_ms);
     Ok(())
   }
 

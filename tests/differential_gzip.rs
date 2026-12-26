@@ -109,6 +109,55 @@ fn property_flate2_compress_barehttp_inflate() {
   });
 }
 
+/// Bodies long enough for the bulk decode loop: short and long match distances,
+/// runs, literal-heavy and incompressible data, at every compression level.
+#[test]
+fn large_bodies_roundtrip_with_exact_limit() {
+  let mut state = 1u32;
+  let mut noise = move || {
+    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    state.to_be_bytes()[0]
+  };
+  let mut bodies: Vec<Vec<u8>> = (1..=40usize)
+    .map(|period| {
+      let pattern: Vec<u8> = (0..period).map(|_| noise()).collect();
+      pattern
+        .iter()
+        .copied()
+        .cycle()
+        .take(3000 + period)
+        .collect()
+    })
+    .collect();
+  bodies.push((0..100_000).map(|_| noise()).collect());
+  bodies.push((0..100_000).map(|_| noise() & noise() & noise()).collect());
+  bodies.push(
+    (0..6000u32)
+      .flat_map(|i| format!("{{\"id\":{i},\"v\":{}}},", i.wrapping_mul(2_654_435_761)).into_bytes())
+      .collect(),
+  );
+  for plain in &bodies {
+    for level in 0..=9 {
+      let mut gz = GzEncoder::new(Vec::new(), Compression::new(level));
+      gz.write_all(plain).unwrap();
+      let gz = gz.finish().unwrap();
+      let mut z = ZlibEncoder::new(Vec::new(), Compression::new(level));
+      z.write_all(plain).unwrap();
+      let z = z.finish().unwrap();
+      assert!(decompress_gzip(&gz, plain.len()).unwrap() == *plain);
+      assert!(decompress_http_deflate(&z, plain.len()).unwrap() == *plain);
+      assert_eq!(
+        decompress_gzip(&gz, plain.len() - 1),
+        Err(DecompressError::LimitExceeded)
+      );
+      assert_eq!(
+        decompress_gzip(&gz[..gz.len() / 2], plain.len()),
+        Err(DecompressError::InvalidInput)
+      );
+    }
+  }
+}
+
 #[test]
 fn response_parse_fixture_subset() {
   // Known-good wire fixtures: both parsers agree on status + body length.

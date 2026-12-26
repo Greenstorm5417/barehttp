@@ -7,6 +7,7 @@ use crate::method::Method;
 use crate::parser::Response;
 use crate::socket::{BlockingSocket, BlockingSocketFactory};
 use crate::util::{form_url_encode, percent_encode};
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -255,11 +256,20 @@ where
   /// assert!(response.status_code() > 0);
   /// # Ok::<(), barehttp::Error>(())
   /// ```
-  pub fn call(self) -> Result<Response, Error> {
+  pub fn call(mut self) -> Result<Response, Error> {
+    let body = self.body.take().map(Cow::Owned);
+    self.dispatch(body)
+  }
+
+  /// Build the request around `body` (borrowed from the caller or owned) and send it.
+  fn dispatch(
+    self,
+    body: Option<Cow<'_, [u8]>>,
+  ) -> Result<Response, Error> {
     if matches!(self.method, Method::Connect) {
       return Err(Error::InvalidRequest(InvalidRequest::ConnectUnsupported));
     }
-    if !self.form_data.is_empty() && self.body.is_some() {
+    if !self.form_data.is_empty() && body.is_some() {
       return Err(Error::InvalidRequest(InvalidRequest::FormAndBody));
     }
 
@@ -280,17 +290,18 @@ where
     }
 
     let prepared_body = if self.form_data.is_empty() {
-      self.body
+      body
     } else {
       if !headers.contains(Headers::CONTENT_TYPE) {
         headers.set(Headers::CONTENT_TYPE, "application/x-www-form-urlencoded");
       }
-      Some(encode_form_pairs(self.form_data.iter().map(|(k, v)| (k.as_str(), v.as_str()))).into_bytes())
+      let form = encode_form_pairs(self.form_data.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+      Some(Cow::Owned(form.into_bytes()))
     };
 
     // POST/PUT/PATCH with no body still send Content-Length: 0 (via empty Some).
-    let body = match (&self.method, prepared_body) {
-      (Method::Post | Method::Put | Method::Patch, None) => Some(Vec::new()),
+    let body_to_send = match (&self.method, prepared_body) {
+      (Method::Post | Method::Put | Method::Patch, None) => Some(Cow::Borrowed(&[][..])),
       (_, other) => other,
     };
 
@@ -302,10 +313,10 @@ where
       .unwrap_or_else(|| self.client.config());
     self
       .client
-      .request_with_config_owned(config, self.method, &url, alloc::borrow::Cow::Owned(headers), body)
+      .request_with_config_cow(config, self.method, &url, Cow::Owned(headers), body_to_send)
   }
 
-  /// Set the body and send ([`Self::call`]).
+  /// Set the body and send ([`Self::call`]), without copying `body`.
   ///
   /// # Errors
   /// Same as [`Self::call`].
@@ -313,8 +324,8 @@ where
     mut self,
     body: impl AsRef<[u8]>,
   ) -> Result<Response, Error> {
-    self.body = Some(body.as_ref().to_vec());
-    self.call()
+    self.body = None;
+    self.dispatch(Some(Cow::Borrowed(body.as_ref())))
   }
 
   /// Encode `iter` as `application/x-www-form-urlencoded` (space as `+`) and send.

@@ -117,6 +117,15 @@ fn gzip_group(c: &mut Criterion) {
     });
   });
 
+  for size in [2_000usize, 64_000] {
+    let plain_len = support::json_body(size).len();
+    let gz = support::gzip_json(size);
+    group.throughput(Throughput::Bytes(plain_len as u64));
+    group.bench_function(BenchmarkId::new("decompress_json", size), |b| {
+      b.iter(|| black_box(decompress_gzip(black_box(&gz), 1 << 20).unwrap()));
+    });
+  }
+
   group.finish();
 }
 

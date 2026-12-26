@@ -2,7 +2,6 @@
 
 mod bit;
 mod crc32;
-mod fixed_tables;
 #[allow(clippy::module_inception)] // RFC 1952 member parser lives in `gzip.rs` by design
 mod gzip;
 mod huffman;
@@ -40,7 +39,9 @@ pub fn decompress_gzip(
   data: &[u8],
   max_out: usize,
 ) -> Result<Vec<u8>, DecompressError> {
-  gzip::decompress_member_owned(data, max_out)
+  let mut out = Vec::new();
+  decompress_gzip_into(data, max_out, &mut out)?;
+  Ok(out)
 }
 
 /// Like [`decompress_gzip`], writing into `out` (cleared first; capacity reused).
@@ -73,11 +74,9 @@ pub fn decompress_http_deflate(
   data: &[u8],
   max_out: usize,
 ) -> Result<Vec<u8>, DecompressError> {
-  match zlib::decompress_owned(data, max_out) {
-    Ok(out) => Ok(out),
-    Err(DecompressError::LimitExceeded) => Err(DecompressError::LimitExceeded),
-    Err(DecompressError::InvalidInput) => decompress_raw_deflate(data, max_out),
-  }
+  let mut out = Vec::new();
+  decompress_http_deflate_into(data, max_out, &mut out)?;
+  Ok(out)
 }
 
 /// Like [`decompress_http_deflate`], writing into `out` (cleared; capacity reused).
@@ -89,11 +88,7 @@ pub(crate) fn decompress_http_deflate_into(
   match zlib::decompress(data, max_out, out) {
     Ok(()) => Ok(()),
     Err(DecompressError::LimitExceeded) => Err(DecompressError::LimitExceeded),
-    // zlib may have filled `out` before rejecting the trailer / stream; clear for raw retry.
-    Err(DecompressError::InvalidInput) => {
-      out.clear();
-      decompress_raw_deflate_into(data, max_out, out)
-    },
+    Err(DecompressError::InvalidInput) => decompress_raw_deflate_into(data, max_out, out),
   }
 }
 
@@ -116,8 +111,8 @@ pub fn decompress_raw_deflate(
   data: &[u8],
   max_out: usize,
 ) -> Result<Vec<u8>, DecompressError> {
-  let mut none = inflate::RunningChecksum::None;
-  let (out, _) = inflate::inflate_owned(data, max_out, &mut none, None)?;
+  let mut out = Vec::new();
+  decompress_raw_deflate_into(data, max_out, &mut out)?;
   Ok(out)
 }
 
@@ -127,7 +122,6 @@ pub(crate) fn decompress_raw_deflate_into(
   max_out: usize,
   out: &mut Vec<u8>,
 ) -> Result<(), DecompressError> {
-  let mut none = inflate::RunningChecksum::None;
-  let _ = inflate::inflate(data, max_out, &mut none, out, None)?;
+  let _ = inflate::inflate(data, max_out, out, None)?;
   Ok(())
 }

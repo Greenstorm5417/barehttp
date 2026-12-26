@@ -1,19 +1,21 @@
 //! LSB-first bit reader (RFC 1951 §3.1.1).
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_lossless)] // bitbuf low bits → u32/u8 by construction after masks
-
 use super::DecompressError;
-use alloc::vec::Vec;
 
 /// Pulls bits from a byte slice; data elements packed LSB-first within each byte.
 ///
-/// Uses a `u64` hold buffer so the inflate loop refills far less often than a `u32` buffer.
+/// `Copy` so the hot inflate loop can work on a register-allocated local and
+/// write it back once.
+#[derive(Clone, Copy)]
 pub(super) struct BitReader<'a> {
   data: &'a [u8],
   /// Next unread byte index into `data`.
   pos: usize,
+  /// Bits at `bitcnt` and above are either zero or a preview of `data[pos..]`,
+  /// so OR-ing those same bytes in again on the next refill is harmless.
   bitbuf: u64,
-  bitcnt: u8,
+  /// Valid low bits of `bitbuf` (≤ 63).
+  bitcnt: u32,
 }
 
 impl<'a> BitReader<'a> {
@@ -26,194 +28,107 @@ impl<'a> BitReader<'a> {
     }
   }
 
-  /// Bits currently buffered (for Huffman fast-path decisions).
+  /// Byte offset of the next unread input byte (whole buffered bytes given back).
+  pub(super) const fn byte_pos(&self) -> usize {
+    self.pos - (self.bitcnt >> 3) as usize
+  }
+
+  /// Top up to at least 56 bits, or to everything left near the end of input.
   #[inline(always)]
-  pub(super) const fn bitcnt(&self) -> u8 {
+  pub(super) fn refill(&mut self) {
+    if !self.refill_word() {
+      while self.bitcnt < 56 {
+        let Some(&byte) = self.data.get(self.pos) else {
+          break;
+        };
+        self.bitbuf |= u64::from(byte) << self.bitcnt;
+        self.pos += 1;
+        self.bitcnt += 8;
+      }
+    }
+  }
+
+  /// Branch-free top up to at least 56 bits. `false` (and no change) when fewer
+  /// than 8 input bytes remain.
+  #[inline(always)]
+  pub(super) fn refill_word(&mut self) -> bool {
+    let Some(word) = self.data.get(self.pos..).and_then(<[u8]>::first_chunk::<8>) else {
+      return false;
+    };
+    self.bitbuf |= u64::from_le_bytes(*word) << self.bitcnt;
+    self.pos += ((63 - self.bitcnt) >> 3) as usize;
+    self.bitcnt |= 0x38;
+    true
+  }
+
+  /// Whether at least `n` input bytes are not yet buffered.
+  #[inline(always)]
+  pub(super) const fn has_bytes(
+    &self,
+    n: usize,
+  ) -> bool {
+    self.data.len() - self.pos >= n
+  }
+
+  /// Buffered bits, next stream bit lowest. Only the low [`Self::available`] are real.
+  #[inline(always)]
+  pub(super) const fn peek(&self) -> u64 {
+    self.bitbuf
+  }
+
+  #[inline(always)]
+  pub(super) const fn available(&self) -> u32 {
     self.bitcnt
   }
 
-  /// Byte offset of the next unread input bit (after accounting for buffered bits).
-  pub(super) fn byte_pos(&self) -> usize {
-    let buffered = usize::from(self.bitcnt >> 3);
-    self.pos.saturating_sub(buffered)
-  }
-
-  /// Pull bytes until the hold has as many bits as possible (up to 56+).
+  /// Drop `n` bits the caller knows are buffered (`n <= available()`).
   #[inline(always)]
-  #[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
-  fn refill(&mut self) {
-    // Bulk LE word loads when plenty of input remains.
-    while self.bitcnt <= 32 {
-      let Some(chunk) = self.data.get(self.pos..self.pos + 4) else {
-        break;
-      };
-      let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-      self.bitbuf |= u64::from(word) << self.bitcnt;
-      self.bitcnt += 32;
-      self.pos += 4;
-    }
-    while self.bitcnt <= 56 {
-      let Some(&byte) = self.data.get(self.pos) else {
-        break;
-      };
-      self.pos += 1;
-      self.bitbuf |= u64::from(byte) << self.bitcnt;
-      self.bitcnt += 8;
-    }
-  }
-
-  #[inline(always)]
-  fn ensure(
+  pub(super) const fn consume(
     &mut self,
-    need: u8,
-  ) -> Result<(), DecompressError> {
-    if self.bitcnt < need {
+    n: u32,
+  ) {
+    self.bitbuf >>= n;
+    self.bitcnt -= n;
+  }
+
+  /// Read `n` ≤ 32 bits as an integer (LSB of the value = first bit in the stream).
+  #[inline]
+  pub(super) fn get_bits(
+    &mut self,
+    n: u32,
+  ) -> Result<usize, DecompressError> {
+    if self.bitcnt < n {
       self.refill();
-      if self.bitcnt < need {
+      if self.bitcnt < n {
         return Err(DecompressError::InvalidInput);
       }
     }
-    Ok(())
-  }
-
-  /// Read `n` bits as an integer (LSB of the value = first bit in the stream).
-  #[inline(always)]
-  pub(super) fn get_bits(
-    &mut self,
-    n: u8,
-  ) -> Result<u32, DecompressError> {
-    if n == 0 {
-      return Ok(0);
-    }
-    if n > 24 {
-      return Err(DecompressError::InvalidInput);
-    }
-    self.ensure(n)?;
-    let mask = (1u32 << n) - 1;
-    let v = (self.bitbuf as u32) & mask;
-    self.bitbuf >>= n;
-    self.bitcnt -= n;
+    #[allow(clippy::cast_possible_truncation)] // masked to n ≤ 32 bits
+    let v = (self.bitbuf & ((1u64 << n) - 1)) as usize;
+    self.consume(n);
     Ok(v)
-  }
-
-  /// Peek the low `n` bits without consuming (caller must have ensured availability).
-  #[inline(always)]
-  pub(super) const fn peek_bits(
-    &self,
-    n: u8,
-  ) -> u32 {
-    let mask = (1u32 << n) - 1;
-    (self.bitbuf as u32) & mask
-  }
-
-  /// Peek up to `n` bits (or fewer at EOF). Returns `(value, bits_available)`.
-  #[inline]
-  pub(super) fn peek_bits_available(
-    &mut self,
-    n: u8,
-  ) -> Result<(u32, u8), DecompressError> {
-    if n == 0 {
-      return Ok((0, 0));
-    }
-    if n > 24 {
-      return Err(DecompressError::InvalidInput);
-    }
-    if self.bitcnt < n {
-      self.refill();
-    }
-    if self.bitcnt == 0 {
-      return Err(DecompressError::InvalidInput);
-    }
-    let have = if self.bitcnt < n {
-      self.bitcnt
-    } else {
-      n
-    };
-    let mask = (1u32 << have) - 1;
-    Ok(((self.bitbuf as u32) & mask, have))
-  }
-
-  /// Drop `n` bits previously peeked (must have been filled).
-  #[inline(always)]
-  pub(super) const fn drop_bits(
-    &mut self,
-    n: u8,
-  ) {
-    if n == 0 {
-      return;
-    }
-    self.bitbuf >>= n;
-    self.bitcnt -= n;
   }
 
   /// Discard bits up to the next byte boundary (RFC 1951 §3.2.4).
   pub(super) const fn align_to_byte(&mut self) {
-    let rem = self.bitcnt & 7;
-    if rem != 0 {
-      self.bitbuf >>= rem;
-      self.bitcnt -= rem;
-    }
+    self.consume(self.bitcnt & 7);
   }
 
-  /// Read one byte after byte-alignment (may drain buffered full bytes).
-  pub(super) fn get_aligned_byte(&mut self) -> Result<u8, DecompressError> {
-    self.align_to_byte();
-    if self.bitcnt >= 8 {
-      let b = self.bitbuf as u8;
-      self.bitbuf >>= 8;
-      self.bitcnt -= 8;
-      return Ok(b);
-    }
-    let b = self
-      .data
-      .get(self.pos)
-      .copied()
-      .ok_or(DecompressError::InvalidInput)?;
-    self.pos += 1;
-    Ok(b)
-  }
-
-  /// Append `len` aligned bytes into `out` (stored blocks). One limit check up front.
-  pub(super) fn copy_aligned_bytes(
+  /// Take `len` whole bytes, starting at the next byte boundary.
+  pub(super) fn take_bytes(
     &mut self,
-    out: &mut Vec<u8>,
     len: usize,
-    max_out: usize,
-  ) -> Result<(), DecompressError> {
+  ) -> Result<&'a [u8], DecompressError> {
     self.align_to_byte();
-    if out.len().saturating_add(len) > max_out {
-      return Err(DecompressError::LimitExceeded);
-    }
-    out.reserve(len);
-    let mut left = len;
-    // Drain buffered full bytes in one extend (bitbuf holds ≤ 7 full bytes after align).
-    if left > 0 && self.bitcnt >= 8 {
-      let mut tmp = [0u8; 8];
-      let mut n = 0usize;
-      while left > 0 && self.bitcnt >= 8 && n < tmp.len() {
-        if let Some(slot) = tmp.get_mut(n) {
-          *slot = self.bitbuf as u8;
-        }
-        self.bitbuf >>= 8;
-        self.bitcnt -= 8;
-        n += 1;
-        left -= 1;
-      }
-      out.extend_from_slice(tmp.get(..n).unwrap_or(&[]));
-    }
-    if left == 0 {
-      return Ok(());
-    }
-    let end = self
-      .pos
-      .checked_add(left)
-      .ok_or(DecompressError::InvalidInput)?;
-    let slice = self
+    self.pos = self.byte_pos();
+    self.bitbuf = 0;
+    self.bitcnt = 0;
+    let bytes = self
       .data
-      .get(self.pos..end)
+      .get(self.pos..)
+      .and_then(|rest| rest.get(..len))
       .ok_or(DecompressError::InvalidInput)?;
-    out.extend_from_slice(slice);
-    self.pos = end;
-    Ok(())
+    self.pos += len;
+    Ok(bytes)
   }
 }

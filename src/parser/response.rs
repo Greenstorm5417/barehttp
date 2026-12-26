@@ -6,6 +6,7 @@ use crate::headers::Headers;
 use crate::parser::chunked::ChunkedDecoder;
 use crate::parser::headers::{ScannedFields, pack_fields, pack_fields_with_tail, scan_fields};
 use crate::parser::version::{Version, parse_status_line};
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use bytes::Bytes;
@@ -84,7 +85,15 @@ pub struct Response {
   reason: CompactString,
   headers: Headers,
   body: Body,
-  trailers: Headers,
+  /// `None` when there are no trailers (nearly always), keeping `Response` small.
+  trailers: Option<Box<Headers>>,
+}
+
+/// What [`Response::trailers`] borrows when there are none.
+static NO_TRAILERS: Headers = Headers::new();
+
+fn box_trailers(trailers: Headers) -> Option<Box<Headers>> {
+  (!trailers.is_empty()).then(|| Box::new(trailers))
 }
 
 impl Response {
@@ -102,13 +111,13 @@ impl Response {
       reason: reason.into(),
       headers,
       body: Body::Bytes(body.into()),
-      trailers,
+      trailers: box_trailers(trailers),
     }
   }
 
   /// Response whose body is `headers.arena()[start..start + len]` (single allocation).
   #[must_use]
-  pub(crate) const fn from_tail(
+  pub(crate) fn from_tail(
     status_code: u16,
     reason: CompactString,
     headers: Headers,
@@ -120,7 +129,7 @@ impl Response {
       reason,
       headers,
       body: Body::Tail(start, len),
-      trailers,
+      trailers: box_trailers(trailers),
     }
   }
 
@@ -160,7 +169,10 @@ impl Response {
   /// Same type as [`Self::headers`]: case-insensitive lookup, ordered iteration.
   #[must_use]
   pub const fn trailers(&self) -> &Headers {
-    &self.trailers
+    match &self.trailers {
+      Some(trailers) => trailers,
+      None => &NO_TRAILERS,
+    }
   }
 
   /// Parse a complete buffered HTTP/1.1 response.
@@ -203,7 +215,7 @@ impl Response {
       reason,
       headers,
       body: Body::Bytes(body),
-      trailers,
+      trailers: box_trailers(trailers),
     })
   }
 
@@ -731,7 +743,10 @@ fn decompress_coding_into(
 /// When the frame header carries a content-size, preallocate exactly and read
 /// straight into `out` (no 8KiB scratch / realloc churn). Unknown size keeps a
 /// mild heuristic reserve then scratch-extends.
+///
+/// Never inlined: its buffers would otherwise sit on the stack for gzip bodies too.
 #[cfg(feature = "zstd")]
+#[inline(never)]
 fn decompress_zstd_into(
   body: &[u8],
   max_body: usize,
@@ -750,7 +765,12 @@ fn decompress_zstd_into(
       return Err(ParseError::BodyExceedsLimit(max_body));
     }
     // Exact prealloc into fused `out` — decode directly, no scratch copy.
-    out.resize(size, 0);
+    if out.capacity() < size {
+      // Zeroed by the allocator, so a declared size alone need not cost memory.
+      *out = alloc::vec![0u8; size];
+    } else {
+      out.resize(size, 0);
+    }
     let mut filled = 0usize;
     while filled < size {
       let dst = out.get_mut(filled..size).unwrap_or(&mut []);
