@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-25
+
+### Changed
+
+- `gzip`: the inflate core is rewritten (still hand-rolled, `no_std`, and free of
+  `unsafe`). Measured on x86-64, typical 200 KB text and JSON bodies decode 2.0–2.6×
+  faster, 2 KB JSON 1.3–1.4×, incompressible or zero-filled gzip bodies 2.5–2.9×.
+  Bodies of a few hundred bytes are about as fast as before; a body of a dozen bytes
+  is some 10 ns slower.
+- `gzip`: over-subscribed Huffman codes, which RFC 1951 does not allow, are now
+  rejected as `InvalidInput`. Some corrupt streams using them used to decode to garbage.
+- Pooled connections no longer re-send unchanged socket timeouts: two fewer system
+  calls per reused request.
+- Request bodies passed to `send`, `request`, or `request_with_config` are borrowed
+  instead of copied. `ClientRequestBuilder::body` still copies.
+- Response bodies of unknown size (chunked, until-close, `deflate`) grow by half
+  instead of doubling, so less memory is held on average while they arrive.
+- A large `Content-Length` or chunk size announced by a server no longer makes the
+  client touch that much memory before the data arrives.
+- `Response` is smaller (432 to 256 bytes on x86-64), and requests use less stack.
+
 ## [0.1.2] - 2026-12-25
 
 ### Security
